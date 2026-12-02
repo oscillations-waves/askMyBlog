@@ -23,6 +23,7 @@ EOF
   cat > "$APP_DIR/index" <<'EOF'
 #!/bin/sh
 echo "index:$DB_PATH" >> "$TRACE_FILE"
+echo "site:${BLOG_SITE_URL:-}" >> "$TRACE_FILE"
 printf '%s' "${INDEX_TEXT:-complete}" > "$DB_PATH"
 if [ "${INDEX_EXIT:-0}" != 0 ]; then
   printf 'partial journal' > "$DB_PATH-journal"
@@ -38,7 +39,7 @@ EOF
 }
 
 start() {
-  env APP_DIR="$APP_DIR" DB_PATH="$DB_PATH" BLOG_REPO=https://example.invalid/blog.git \
+  env APP_DIR="$APP_DIR" DB_PATH="$DB_PATH" BLOG_SITE_URL=https://example.invalid/blog/ BLOG_PATH= BLOG_REPO=https://example.invalid/blog.git \
     GEMINI_API_KEY=test-key TRACE_FILE="$TRACE_FILE" PATH="$CASE_DIR/bin:$PATH" \
     INDEX_EXIT="${1:-0}" sh "$REPO_DIR/entrypoint.sh" > "$CASE_DIR/output" 2>&1
 }
@@ -61,6 +62,8 @@ INDEX_PATH=$(sed -n 's/^index://p' "$TRACE_FILE")
 [ ! -e "$INDEX_PATH" ] || fail 'successful index left its temporary database'
 CLONE_DIR=$(sed -n 's/^clone://p' "$TRACE_FILE")
 [ ! -d "$CLONE_DIR" ] || fail 'successful index left its clone directory'
+if grep -q '^clone:' "$TRACE_FILE"; then fail 'published-site startup tried cloning a repository'; fi
+grep -q '^site:https://example.invalid/blog/$' "$TRACE_FILE" || fail 'published site was not passed to the indexer'
 
 fixture existing-index
 mkdir -p "$(dirname "$DB_PATH")"

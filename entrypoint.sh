@@ -12,12 +12,8 @@ fi
 export DB_PATH
 mkdir -p "$(dirname "$DB_PATH")"
 
-CLONE_DIR=
 TEMP_DB=
 cleanup() {
-  if [ -n "$CLONE_DIR" ]; then
-    rm -rf "$CLONE_DIR"
-  fi
   if [ -n "$TEMP_DB" ]; then
     rm -f "$TEMP_DB" "$TEMP_DB-journal" "$TEMP_DB-wal" "$TEMP_DB-shm"
   fi
@@ -40,9 +36,9 @@ if [ ! -s "$DB_PATH" ]; then
       exit 1
     fi
 
-    CLONE_DIR="$(mktemp -d)"
-    git clone --depth 1 "${BLOG_REPO:-https://github.com/oscillations-waves/shravani.roy.git}" "$CLONE_DIR"
-    BLOG_PATH="${CLONE_DIR}/src/content/blog" DB_PATH="$TEMP_DB" "$APP_DIR/index"
+    # The indexer reads BLOG_SITE_URL unless a local BLOG_PATH is supplied.
+    # Published content needs no source repository checkout or Git credentials.
+    DB_PATH="$TEMP_DB" "$APP_DIR/index"
   fi
 
   if [ ! -s "$TEMP_DB" ]; then
