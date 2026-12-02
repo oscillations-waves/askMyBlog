@@ -1,4 +1,4 @@
-// Command index walks BLOG_PATH, chunks each post and writes embeddings to DB_PATH.
+// Command index reads local Markdown or published articles and writes embeddings to DB_PATH.
 package main
 
 import (
@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,13 +39,16 @@ func run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	blogPath := envOr("BLOG_PATH", "../../shravani.roy/src/content/blog")
 	dbPath := envOr("DB_PATH", "./blog.db")
 	apiKey := os.Getenv("GEMINI_API_KEY")
 	if apiKey == "" {
 		return fmt.Errorf("GEMINI_API_KEY is not set")
 	}
 
+	posts, err := loadPosts(ctx)
+	if err != nil {
+		return err
+	}
 	store, err := db.Open(dbPath)
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
@@ -56,28 +60,19 @@ func run(ctx context.Context) (err error) {
 		return fmt.Errorf("embed client: %w", err)
 	}
 
-	files, err := findMarkdown(blogPath)
-	if err != nil {
-		return fmt.Errorf("walk %s: %w", blogPath, err)
-	}
-	if len(files) == 0 {
-		return fmt.Errorf("no markdown files in %s", blogPath)
-	}
-
-	fmt.Printf("\n🔍 Found %d post(s) in %s\n\n", len(files), blogPath)
-
+	fmt.Printf("\n🔍 Found %d post(s)\n\n", len(posts))
 	var failures []error
-	for _, f := range files {
+	for _, entry := range posts {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("indexing stopped: %w", err)
 		}
-		if err := indexFile(ctx, store, ec, f); err != nil {
-			log.Printf("  ✗ %s: %v", f, err)
-			failures = append(failures, fmt.Errorf("%s: %w", f, err))
+		if err := indexPost(ctx, store, ec, entry); err != nil {
+			log.Printf("  ✗ %s: %v", entry.slug, err)
+			failures = append(failures, fmt.Errorf("%s: %w", entry.slug, err))
 		}
 	}
 	if len(failures) > 0 {
-		return fmt.Errorf("indexing failed for %d of %d post(s): %w", len(failures), len(files), errors.Join(failures...))
+		return fmt.Errorf("indexing failed for %d of %d post(s): %w", len(failures), len(posts), errors.Join(failures...))
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("indexing stopped: %w", err)
@@ -92,15 +87,41 @@ func run(ctx context.Context) (err error) {
 	return nil
 }
 
-func indexFile(ctx context.Context, store *db.DB, ec *embed.Client, path string) error {
+func loadPosts(ctx context.Context) ([]post, error) {
+	if site := os.Getenv("BLOG_SITE_URL"); site != "" && os.Getenv("BLOG_PATH") == "" {
+		client := &http.Client{Timeout: 20 * time.Second}
+		return fetchPublishedPosts(ctx, client, site)
+	}
+
+	blogPath := envOr("BLOG_PATH", "../../shravani.roy/src/content/blog")
+	files, err := findMarkdown(blogPath)
+	if err != nil {
+		return nil, fmt.Errorf("walk %s: %w", blogPath, err)
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no markdown files in %s", blogPath)
+	}
+
+	posts := make([]post, 0, len(files))
+	for _, f := range files {
+		entry, err := readMarkdown(f)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", f, err)
+		}
+		posts = append(posts, entry)
+	}
+	return posts, nil
+}
+
+func readMarkdown(path string) (post, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return post{}, err
 	}
 	var m meta
 	body, err := frontmatter.Parse(strings.NewReader(string(raw)), &m)
 	if err != nil {
-		return fmt.Errorf("frontmatter: %w", err)
+		return post{}, fmt.Errorf("frontmatter: %w", err)
 	}
 
 	slug := filepath.Base(filepath.Dir(path))
@@ -108,16 +129,13 @@ func indexFile(ctx context.Context, store *db.DB, ec *embed.Client, path string)
 	if title == "" {
 		title = slug
 	}
-	date := ""
-	if m.Date != "" {
-		date = m.Date
-	}
-	tags := strings.Join(m.Tags, ", ")
+	return post{slug: slug, title: title, date: m.Date, tags: strings.Join(m.Tags, ", "), text: chunk.StripMarkdown(string(body))}, nil
+}
 
-	plain := chunk.StripMarkdown(string(body))
-	chunks := chunk.Split(plain)
+func indexPost(ctx context.Context, store *db.DB, ec *embed.Client, entry post) error {
+	chunks := chunk.Split(entry.text)
 	if len(chunks) == 0 {
-		fmt.Printf("  ⚠ %s — empty, skipping\n", slug)
+		fmt.Printf("  ⚠ %s — empty, skipping\n", entry.slug)
 		return nil
 	}
 
@@ -146,15 +164,15 @@ func indexFile(ctx context.Context, store *db.DB, ec *embed.Client, path string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := store.ClearSlug(slug); err != nil {
+	if err := store.ClearSlug(entry.slug); err != nil {
 		return fmt.Errorf("clear slug: %w", err)
 	}
 	for i, c := range chunks {
 		_, err := store.Insert(db.Chunk{
-			Slug:       slug,
-			Title:      title,
-			Date:       date,
-			Tags:       tags,
+			Slug:       entry.slug,
+			Title:      entry.title,
+			Date:       entry.date,
+			Tags:       entry.tags,
 			ChunkIndex: c.Index,
 			Content:    c.Text,
 		}, embeddings[i])
@@ -162,8 +180,16 @@ func indexFile(ctx context.Context, store *db.DB, ec *embed.Client, path string)
 			return fmt.Errorf("insert: %w", err)
 		}
 	}
-	fmt.Printf("  ✓ %s — %d chunk(s)\n", slug, len(chunks))
+	fmt.Printf("  ✓ %s — %d chunk(s)\n", entry.slug, len(chunks))
 	return nil
+}
+
+func indexFile(ctx context.Context, store *db.DB, ec *embed.Client, path string) error {
+	entry, err := readMarkdown(path)
+	if err != nil {
+		return err
+	}
+	return indexPost(ctx, store, ec, entry)
 }
 
 func findMarkdown(root string) ([]string, error) {

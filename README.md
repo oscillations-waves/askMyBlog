@@ -26,7 +26,7 @@ a Gemini answer over server sent events (SSE).
 ├── main.go                 # Server configuration, CORS, health endpoints
 ├── ask.go                  # Request validation and SSE streaming
 ├── cache.go                # Bounded cache of completed answers
-├── cmd/index/main.go       # Markdown/MDX indexing CLI
+├── cmd/index/              # Local Markdown/MDX or published RSS/article indexing
 ├── internal/
 │   ├── chunk/chunk.go      # Markdown stripping and overlapping chunks
 │   ├── db/db.go            # SQLite storage and vector search
@@ -73,18 +73,23 @@ database; indexing and serving do not run concurrently.
 | `GEMINI_MODEL` | `gemini-flash-latest` | Model used to generate answers |
 | `REQUEST_TIMEOUT` | `60s` | Total deadline for retrieval, answer generation, and retries |
 | `INDEX_TIMEOUT` | `10m` | Total deadline for the indexing CLI; accepts Go durations such as `15m` |
-| `BLOG_PATH` | `../../shravani.roy/src/content/blog` | CLI source directory; container startup uses the cloned blog content |
-| `BLOG_REPO` | `https://github.com/oscillations-waves/shravani.roy.git` | Repository cloned at startup when no reusable index exists |
+| `BLOG_PATH` | `../../shravani.roy/src/content/blog` for local indexing | Local Markdown/MDX source; when explicitly set, takes precedence over `BLOG_SITE_URL` |
+| `BLOG_SITE_URL` | `https://oscillations-waves.github.io/shravani.roy/` in Docker | Public website indexed through RSS and rendered articles when `BLOG_PATH` is unset |
 | `APP_DIR` | `/app` | Installation directory containing the binaries and optional `prebuilt/blog.db` |
 
 ## Container startup and deployment
 
-The runtime image contains the server and indexer binaries, Git, and CA
+The runtime image contains the server and indexer binaries and CA
 certificates. Startup reuses a nonempty database at `DB_PATH`. If none exists, it
-copies an optional `/app/prebuilt/blog.db`, or clones the blog and runs the
+copies an optional `/app/prebuilt/blog.db`, or reads the published blog and runs the
 indexer. New databases are built beside the destination and renamed into place
 only on success. Failed builds stop startup and clean temporary files; the server
 starts after indexing finishes.
+
+The published indexer discovers posts through `rss.xml` and reads each rendered
+`<article>`. It needs no access to the source repository. Set `BLOG_PATH` to a
+mounted local content directory to index Markdown/MDX instead; that setting
+takes precedence over `BLOG_SITE_URL`.
 
 To avoid embedding the entire blog on each fresh container, use a durable volume
 or package a prepared index. For a durable volume:
@@ -118,7 +123,12 @@ The runtime still needs `GEMINI_API_KEY` to answer questions.
 For Hugging Face Spaces, choose the Docker SDK, add `GEMINI_API_KEY` as a secret,
 and set `ALLOWED_ORIGIN` to the blog's origin. Mount durable storage at `/data` if
 available, or include a prepared index. Without either, every fresh container
-must clone and embed the blog before it opens its HTTP port.
+must fetch and embed the blog before it opens its HTTP port.
+
+The Space has its own Git repository. Merging a GitHub PR does not update its
+running image: push the tested source to `https://huggingface.co/spaces/roybonny/askmyblog`
+and wait for the build to finish. Verify `/healthz` returns `{"status":"ok"}` and
+`/readyz` returns a nonzero indexed chunk count after deployment.
 
 Hosting wake-up time remains separate from application processing; see
 [Spaces sleep behavior](https://huggingface.co/docs/hub/en/spaces-gpus#sleep-time).

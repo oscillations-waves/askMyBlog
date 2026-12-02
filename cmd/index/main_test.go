@@ -53,7 +53,7 @@ func indexCommand(t *testing.T, mode, content string) (*exec.Cmd, context.Cancel
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
 		switch key {
-		case "ASKMYBLOG_INDEX_HELPER", "BLOG_PATH", "DB_PATH", "GEMINI_API_KEY", "INDEX_TIMEOUT":
+		case "ASKMYBLOG_INDEX_HELPER", "BLOG_PATH", "BLOG_SITE_URL", "DB_PATH", "GEMINI_API_KEY", "INDEX_TIMEOUT":
 			continue
 		}
 		cmd.Env = append(cmd.Env, item)
@@ -156,5 +156,88 @@ func TestIndexFileKeepsOldPostWhenALaterEmbeddingBatchFails(t *testing.T) {
 	}
 	if len(results) != 1 || results[0].Content != "Previously indexed content" {
 		t.Fatalf("failed embedding replaced the prior post: %+v", results)
+	}
+}
+
+func TestRunAppliesIndexDeadlineToPublishedFeedFetch(t *testing.T) {
+	t.Setenv("BLOG_PATH", "")
+	t.Setenv("BLOG_SITE_URL", "https://published.example")
+	t.Setenv("DB_PATH", filepath.Join(t.TempDir(), "blog.db"))
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("INDEX_TIMEOUT", "50ms")
+	originalTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok || time.Until(deadline) > time.Second {
+			return nil, errors.New("published feed request has no configured index deadline")
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("published feed fetch error = %v, want configured deadline exceeded", err)
+	}
+}
+
+func TestRunIndexesPublishedPosts(t *testing.T) {
+	t.Setenv("BLOG_PATH", "")
+	t.Setenv("BLOG_SITE_URL", "https://published.example/site")
+	dbPath := filepath.Join(t.TempDir(), "blog.db")
+	t.Setenv("DB_PATH", dbPath)
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("INDEX_TIMEOUT", "5s")
+	vector := make([]float32, embed.EmbedDims)
+	vector[0] = 1
+	originalTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case r.Method == http.MethodGet && r.URL.String() == "https://published.example/site/rss.xml":
+			body = `<rss><channel><item><title>Published title</title><link>/site/blog/published-post/</link><pubDate>Tue, 24 Nov 2026 00:00:00 GMT</pubDate><category>go</category></item></channel></rss>`
+		case r.Method == http.MethodGet && r.URL.String() == "https://published.example/site/blog/published-post/":
+			body = `<html><header>Outside article</header><article><h1>Published heading</h1><p>Published searchable content.</p></article></html>`
+		case r.Method == http.MethodPost && r.URL.Host == "generativelanguage.googleapis.com":
+			var request struct {
+				Requests []json.RawMessage `json:"requests"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				return nil, err
+			}
+			values := make([]map[string]any, len(request.Requests))
+			for i := range values {
+				values[i] = map[string]any{"values": vector}
+			}
+			encoded, err := json.Marshal(map[string]any{"embeddings": values})
+			if err != nil {
+				return nil, err
+			}
+			body = string(encoded)
+		default:
+			return nil, errors.New("unexpected external request: " + r.Method + " " + r.URL.String())
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	if err := run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	results, err := store.Search(vector, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("published index contains %d chunks, want 1: %+v", len(results), results)
+	}
+	got := results[0]
+	if got.Slug != "published-post" || got.Title != "Published title" || got.Date != "Tue, 24 Nov 2026 00:00:00 GMT" || got.Tags != "go" || got.Content != "Published heading Published searchable content." {
+		t.Fatalf("indexed published chunk = %+v", got)
 	}
 }
